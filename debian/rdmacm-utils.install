@@ -1,4 +1,5 @@
 usr/bin/cmtime
+usr/bin/cmtime_tcp
 usr/bin/mckey
 usr/bin/rcopy
 usr/bin/rdma_client
@@ -12,6 +13,7 @@ usr/bin/ucmatose
 usr/bin/udaddy
 usr/bin/udpong
 usr/share/man/man1/cmtime.1
+usr/share/man/man1/cmtime_tcp.1
 usr/share/man/man1/mckey.1
 usr/share/man/man1/rcopy.1
 usr/share/man/man1/rdma_client.1

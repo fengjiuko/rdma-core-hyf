@@ -655,6 +655,7 @@ fi
 
 %files -n librdmacm-utils
 %{_bindir}/cmtime
+%{_bindir}/cmtime_tcp
 %{_bindir}/mckey
 %{_bindir}/rcopy
 %{_bindir}/rdma_client
@@ -668,6 +669,7 @@ fi
 %{_bindir}/udaddy
 %{_bindir}/udpong
 %{_mandir}/man1/cmtime.*
+%{_mandir}/man1/cmtime_tcp.*
 %{_mandir}/man1/mckey.*
 %{_mandir}/man1/rcopy.*
 %{_mandir}/man1/rdma_client.*

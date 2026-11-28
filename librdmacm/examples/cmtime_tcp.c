@@ -1,0 +1,670 @@
+/* GPLv2 or OpenIB.org BSD (MIT) See COPYING file */
+
+#define _GNU_SOURCE
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <getopt.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <netdb.h>
+#include <netinet/tcp.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include <ccan/minmax.h>
+#include <infiniband/verbs.h>
+#include <util/util.h>
+
+#include "common.h"
+
+#define PROTOCOL_MAGIC 0x434d5431 /* CMT1 */
+#define QP_FIELD_MAX 0xffffff
+
+enum addressing {
+	IB_LID,
+	IB_GLOBAL,
+	ROCE_V1,
+	ROCE_V2,
+};
+
+struct wire_port {
+	uint32_t magic;
+	uint32_t count;
+	uint32_t addressing;
+	uint32_t mtu;
+	uint32_t lid;
+	uint8_t gid[16];
+};
+
+struct wire_qp {
+	uint32_t qpn;
+	uint32_t psn;
+};
+
+_Static_assert(sizeof(struct wire_port) == 36, "unexpected port wire size");
+_Static_assert(sizeof(struct wire_qp) == 8, "unexpected QP wire size");
+
+struct endpoint {
+	struct ibv_context *context;
+	struct ibv_pd *pd;
+	struct ibv_cq *cq;
+	struct wire_port local;
+	struct ibv_ah_attr ah;
+	enum ibv_mtu mtu;
+};
+
+enum step {
+	FULL_CONNECT, CREATE_QP, INIT_QP, EXCHANGE_QP,
+	RTR_QP, RTS_QP, PEER_READY, DESTROY_QP, STEP_COUNT
+};
+
+struct timing {
+	uint64_t total;
+	uint64_t sum;
+	uint64_t min;
+	uint64_t max;
+	unsigned int samples;
+};
+
+static const char *const step_names[STEP_COUNT] = {
+	"full connect", "create qp", "init qp", "exchange qp",
+	"rtr qp", "rts qp", "peer ready", "destroy qp",
+};
+
+static bool empty_gid(const uint8_t *gid)
+{
+	static const uint8_t zero[16];
+
+	return memcmp(gid, zero, sizeof(zero)) == 0;
+}
+
+static int set_socket_timeout(int fd, int seconds)
+{
+	struct timeval timeout = { .tv_sec = seconds };
+
+	return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
+	       setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+}
+
+static int open_control(const char *host, const char *bind_addr,
+			const char *service, int seconds)
+{
+	struct addrinfo hints = {
+		.ai_socktype = SOCK_STREAM,
+		.ai_flags = AI_NUMERICSERV,
+	}, *addresses, *addr;
+	int fd = -1, one = 1, saved_errno = EADDRNOTAVAIL, ret;
+
+	ret = getaddrinfo(host ? host : bind_addr, service, &hints, &addresses);
+	if (ret) {
+		fprintf(stderr, "TCP address: %s\n", gai_strerror(ret));
+		return -1;
+	}
+
+	for (addr = addresses; addr; addr = addr->ai_next) {
+		fd = socket(addr->ai_family, SOCK_STREAM | SOCK_CLOEXEC,
+			    addr->ai_protocol);
+		if (fd < 0) {
+			saved_errno = errno;
+			continue;
+		}
+		if (!set_socket_timeout(fd, seconds)) {
+			if (host) {
+				if (!connect(fd, addr->ai_addr, addr->ai_addrlen))
+					break;
+			} else if (!setsockopt(fd, SOL_SOCKET, SO_REUSEADDR,
+					       &one, sizeof(one)) &&
+				   !bind(fd, addr->ai_addr, addr->ai_addrlen) &&
+				   !listen(fd, 1)) {
+				break;
+			}
+		}
+		saved_errno = errno;
+		close(fd);
+		fd = -1;
+	}
+	freeaddrinfo(addresses);
+	if (fd < 0) {
+		errno = saved_errno == EINPROGRESS ? ETIMEDOUT : saved_errno;
+		perror(host ? "TCP connect" : "TCP listen");
+		return -1;
+	}
+
+	if (!host) {
+		int client;
+
+		printf("Listening on TCP %s port %s\n", bind_addr, service);
+		fflush(stdout);
+		do {
+			client = accept4(fd, NULL, NULL, SOCK_CLOEXEC);
+		} while (client < 0 && errno == EINTR);
+		saved_errno = errno;
+		close(fd);
+		fd = client;
+		if (fd < 0) {
+			errno = saved_errno;
+			perror("TCP accept");
+			return -1;
+		}
+	}
+
+	if (set_socket_timeout(fd, seconds) ||
+	    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one))) {
+		perror("TCP socket options");
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static int send_all(int fd, const void *data, size_t size)
+{
+	const char *buf = data;
+	ssize_t n;
+
+	while (size) {
+		n = send(fd, buf, size, MSG_NOSIGNAL);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0) {
+			if (!n)
+				errno = EPIPE;
+			return -1;
+		}
+		buf += n;
+		size -= n;
+	}
+	return 0;
+}
+
+static int recv_all(int fd, void *data, size_t size)
+{
+	char *buf = data;
+	ssize_t n;
+
+	while (size) {
+		n = recv(fd, buf, size, 0);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0) {
+			if (!n)
+				errno = ECONNRESET;
+			return -1;
+		}
+		buf += n;
+		size -= n;
+	}
+	return 0;
+}
+
+static int exchange(int fd, bool client, const void *local, void *peer,
+		    size_t size)
+{
+	/* Opposite I/O order also works when a batch exceeds the TCP buffers. */
+	if (client) {
+		if (send_all(fd, local, size) || recv_all(fd, peer, size))
+			return -1;
+	} else if (recv_all(fd, peer, size) || send_all(fd, local, size)) {
+		return -1;
+	}
+	return 0;
+}
+
+static int open_endpoint(struct endpoint *ep, const char *device, int port,
+			 int gid_index, unsigned int count)
+{
+	struct ibv_device **devices, **entry;
+	struct ibv_device_attr device_attr;
+	struct ibv_gid_entry gid;
+	struct ibv_port_attr attr;
+	enum addressing addressing = IB_LID;
+	int ret;
+
+	devices = ibv_get_device_list(NULL);
+	if (!devices) {
+		perror("ibv_get_device_list");
+		return -1;
+	}
+	for (entry = devices; *entry; entry++)
+		if (!strcmp(ibv_get_device_name(*entry), device))
+			break;
+	if (!*entry) {
+		fprintf(stderr, "RDMA device %s not found\n", device);
+		ibv_free_device_list(devices);
+		return -1;
+	}
+	ep->context = ibv_open_device(*entry);
+	ibv_free_device_list(devices);
+	if (!ep->context) {
+		perror("ibv_open_device");
+		return -1;
+	}
+
+	ret = ibv_query_device(ep->context, &device_attr);
+	if (ret) {
+		fprintf(stderr, "ibv_query_device: %s\n", strerror(ret));
+		return -1;
+	}
+	if (device_attr.max_qp <= 0 || count > (unsigned int)device_attr.max_qp) {
+		fprintf(stderr, "%s supports up to %d QPs (requested %u)\n",
+			device, device_attr.max_qp, count);
+		return -1;
+	}
+
+	ret = ibv_query_port(ep->context, port, &attr);
+	if (ret) {
+		fprintf(stderr, "ibv_query_port %d: %s\n", port, strerror(ret));
+		return -1;
+	}
+	if (attr.state != IBV_PORT_ACTIVE) {
+		fprintf(stderr, "%s port %d is not active\n", device, port);
+		return -1;
+	}
+
+	switch (attr.link_layer) {
+	case IBV_LINK_LAYER_INFINIBAND:
+		if (!attr.lid || attr.lid >= 0xc000) {
+			fprintf(stderr, "%s port %d has no unicast LID\n",
+				device, port);
+			return -1;
+		}
+		if (gid_index >= 0)
+			addressing = IB_GLOBAL;
+		break;
+	case IBV_LINK_LAYER_ETHERNET:
+		/* The queried GID will select the RoCE version. */
+		break;
+	default:
+		fprintf(stderr, "Unsupported RDMA link layer %u\n",
+			attr.link_layer);
+		return -1;
+	}
+	if (gid_index < 0 && (attr.link_layer == IBV_LINK_LAYER_ETHERNET ||
+			      (attr.flags & IBV_QPF_GRH_REQUIRED))) {
+		fprintf(stderr, "%s port %d requires a GID index (-g)\n",
+			device, port);
+		return -1;
+	}
+
+	if (gid_index >= 0) {
+		ret = ibv_query_gid_ex(ep->context, port, gid_index, &gid, 0);
+		if (ret || empty_gid(gid.gid.raw)) {
+			fprintf(stderr, "Cannot use GID index %d on %s port %d\n",
+				gid_index, device, port);
+			return -1;
+		}
+		if (attr.link_layer == IBV_LINK_LAYER_ETHERNET) {
+			if (gid.gid_type == IBV_GID_TYPE_ROCE_V1)
+				addressing = ROCE_V1;
+			else if (gid.gid_type == IBV_GID_TYPE_ROCE_V2)
+				addressing = ROCE_V2;
+			else {
+				fprintf(stderr, "GID index %d is not a RoCE GID\n",
+					gid_index);
+				return -1;
+			}
+		}
+		memcpy(ep->local.gid, gid.gid.raw, sizeof(ep->local.gid));
+		ep->ah.is_global = 1;
+		ep->ah.grh.sgid_index = gid_index;
+		ep->ah.grh.hop_limit = 64;
+	}
+
+	ep->ah.port_num = port;
+	ep->local.magic = htonl(PROTOCOL_MAGIC);
+	ep->local.count = htonl(count);
+	ep->local.addressing = htonl(addressing);
+	ep->local.mtu = htonl(attr.active_mtu);
+	ep->local.lid = htonl(attr.lid);
+	ep->pd = ibv_alloc_pd(ep->context);
+	if (!ep->pd) {
+		perror("ibv_alloc_pd");
+		return -1;
+	}
+	ep->cq = ibv_create_cq(ep->context, 1, NULL, NULL, 0);
+	if (!ep->cq) {
+		perror("ibv_create_cq");
+		return -1;
+	}
+	return 0;
+}
+
+static int exchange_ports(int fd, bool client, struct endpoint *ep)
+{
+	enum addressing addressing = ntohl(ep->local.addressing);
+	struct wire_port peer;
+	uint32_t mtu, lid;
+
+	if (exchange(fd, client, &ep->local, &peer, sizeof(peer))) {
+		perror("Exchange RDMA ports");
+		return -1;
+	}
+	if (peer.magic != ep->local.magic ||
+	    peer.count != ep->local.count ||
+	    peer.addressing != ep->local.addressing) {
+		fprintf(stderr, "Peers must use the same protocol, connection count and addressing mode\n");
+		return -1;
+	}
+
+	mtu = ntohl(peer.mtu);
+	lid = ntohl(peer.lid);
+	if (mtu < IBV_MTU_256 || mtu > IBV_MTU_4096 ||
+	    (addressing <= IB_GLOBAL && (!lid || lid >= 0xc000)) ||
+	    (ep->ah.is_global && empty_gid(peer.gid))) {
+		fprintf(stderr, "Invalid peer RDMA port information\n");
+		return -1;
+	}
+	ep->mtu = min(mtu, ntohl(ep->local.mtu));
+	if (addressing <= IB_GLOBAL)
+		ep->ah.dlid = lid;
+	memcpy(ep->ah.grh.dgid.raw, peer.gid, sizeof(peer.gid));
+	return 0;
+}
+
+static void record(struct timing *timing, uint64_t start)
+{
+	uint64_t elapsed = gettime_us() - start;
+
+	if (!timing->samples || elapsed < timing->min)
+		timing->min = elapsed;
+	timing->max = max(timing->max, elapsed);
+	timing->sum += elapsed;
+	timing->samples++;
+}
+
+static int modify_qps(struct ibv_qp **qps, unsigned int count,
+		      const struct wire_qp *dest, struct ibv_qp_attr *attr,
+		      int mask, struct timing *timing, enum step step)
+{
+	uint64_t start = gettime_us(), sample;
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < count; i++) {
+		if (step == RTR_QP) {
+			attr->dest_qp_num = ntohl(dest[i].qpn);
+			attr->rq_psn = ntohl(dest[i].psn);
+		} else if (step == RTS_QP) {
+			attr->sq_psn = ntohl(dest[i].psn);
+		}
+		sample = gettime_us();
+		ret = ibv_modify_qp(qps[i], attr, mask);
+		record(&timing[step], sample);
+		if (ret) {
+			fprintf(stderr, "%s #%u: %s\n", step_names[step],
+				i + 1, strerror(ret));
+			return -1;
+		}
+	}
+	timing[step].total = gettime_us() - start;
+	return 0;
+}
+
+static int run_batch(int fd, bool client, struct endpoint *ep, unsigned int count,
+		     struct timing *timing)
+{
+	const struct ibv_qp_init_attr qp_init = {
+		.send_cq = ep->cq,
+		.recv_cq = ep->cq,
+		.cap = { .max_send_wr = 1, .max_recv_wr = 1,
+			 .max_send_sge = 1, .max_recv_sge = 1 },
+		.qp_type = IBV_QPT_RC,
+	};
+	struct ibv_qp_attr init = {
+		.qp_state = IBV_QPS_INIT,
+		.port_num = ep->ah.port_num,
+	};
+	struct ibv_qp_attr rtr = {
+		.qp_state = IBV_QPS_RTR,
+		.ah_attr = ep->ah,
+		.path_mtu = ep->mtu,
+		.max_dest_rd_atomic = 1,
+		.min_rnr_timer = 12,
+	};
+	struct ibv_qp_attr rts = {
+		.qp_state = IBV_QPS_RTS,
+		.timeout = 14,
+		.retry_cnt = 7,
+		.rnr_retry = 7,
+		.max_rd_atomic = 1,
+	};
+	struct ibv_qp **qps;
+	struct wire_qp *local, *peer;
+	unsigned int i, created = 0;
+	uint64_t full_start, start, sample;
+	uint8_t ready = 1, peer_ready;
+	int ret = -1, err;
+
+	/* Allocate one entry for an empty batch to keep calloc(0) portable. */
+	qps = calloc(count ? count : 1, sizeof(*qps));
+	local = calloc(count ? count : 1, sizeof(*local));
+	peer = calloc(count ? count : 1, sizeof(*peer));
+	if (!qps || !local || !peer) {
+		perror("Allocate QP batch");
+		goto out;
+	}
+	for (i = 0; i < count; i++)
+		local[i].psn = htonl(get_random() & QP_FIELD_MAX);
+
+	/* Both peers finish batch preparation before starting the timer. */
+	if (exchange(fd, client, &ready, &peer_ready, sizeof(ready))) {
+		perror("Synchronize QP batch");
+		goto out;
+	}
+	if (peer_ready != ready) {
+		fprintf(stderr, "Unexpected QP batch status\n");
+		goto out;
+	}
+
+	full_start = start = gettime_us();
+	for (i = 0; i < count; i++) {
+		struct ibv_qp_init_attr attr = qp_init;
+
+		sample = gettime_us();
+		qps[i] = ibv_create_qp(ep->pd, &attr);
+		record(&timing[CREATE_QP], sample);
+		if (!qps[i]) {
+			perror("ibv_create_qp");
+			goto out;
+		}
+		created++;
+		local[i].qpn = htonl(qps[i]->qp_num);
+	}
+	timing[CREATE_QP].total = gettime_us() - start;
+
+	if (modify_qps(qps, count, NULL, &init, IBV_QP_STATE |
+		       IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS,
+		       timing, INIT_QP))
+		goto out;
+
+	start = gettime_us();
+	if (exchange(fd, client, local, peer, count * sizeof(*local))) {
+		perror("Exchange QP endpoints");
+		goto out;
+	}
+	for (i = 0; i < count; i++) {
+		if (!peer[i].qpn || ntohl(peer[i].qpn) > QP_FIELD_MAX ||
+		    ntohl(peer[i].psn) > QP_FIELD_MAX) {
+			fprintf(stderr, "Invalid peer QP endpoint #%u\n", i + 1);
+			goto out;
+		}
+	}
+	timing[EXCHANGE_QP].total = gettime_us() - start;
+
+	if (modify_qps(qps, count, peer, &rtr, IBV_QP_STATE | IBV_QP_AV |
+		       IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
+		       IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER,
+		       timing, RTR_QP) ||
+	    modify_qps(qps, count, local, &rts, IBV_QP_STATE | IBV_QP_TIMEOUT |
+		       IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN |
+		       IBV_QP_MAX_QP_RD_ATOMIC, timing, RTS_QP))
+		goto out;
+
+	start = gettime_us();
+	if (exchange(fd, client, &ready, &peer_ready, sizeof(ready))) {
+		perror("Exchange QP ready status");
+		goto out;
+	}
+	if (peer_ready != ready) {
+		fprintf(stderr, "Unexpected QP ready status\n");
+		goto out;
+	}
+	sample = gettime_us();
+	timing[FULL_CONNECT].total = sample - full_start;
+	timing[PEER_READY].total = sample - start;
+	ret = 0;
+
+out:
+	if (ret)
+		shutdown(fd, SHUT_RDWR);
+	start = gettime_us();
+	for (i = 0; i < created; i++) {
+		sample = gettime_us();
+		err = ibv_destroy_qp(qps[i]);
+		record(&timing[DESTROY_QP], sample);
+		if (err) {
+			fprintf(stderr, "ibv_destroy_qp #%u: %s\n", i + 1,
+				strerror(err));
+			ret = -1;
+		}
+	}
+	timing[DESTROY_QP].total = gettime_us() - start;
+	free(peer);
+	free(local);
+	free(qps);
+	/* Complete warmup teardown on both peers before the measured batch. */
+	if (!ret) {
+		if (exchange(fd, client, &ready, &peer_ready, sizeof(ready))) {
+			perror("Synchronize QP teardown");
+			ret = -1;
+		} else if (peer_ready != ready) {
+			fprintf(stderr, "Unexpected QP teardown status\n");
+			ret = -1;
+		}
+	}
+	return ret;
+}
+
+static void show_results(bool client, unsigned int count, struct timing *timing)
+{
+	int i;
+
+	printf("%s TCP-coordinated RC QP results:\n", client ? "Client" : "Server");
+	printf("qp_conn        %10u\n", count);
+	printf("step             avg/conn  total(us)    us/conn    sum(us)    max(us)    min(us)\n");
+	for (i = 0; i < STEP_COUNT; i++) {
+		struct timing *t = &timing[i];
+
+		printf("%-13s  %10" PRIu64 " %10" PRIu64 " %10" PRIu64
+		       " %10" PRIu64 " %10" PRIu64 " %10" PRIu64 "\n",
+		       step_names[i], count ? t->total / count : 0, t->total,
+		       t->samples ? t->sum / t->samples : 0, t->sum,
+		       t->max, t->min);
+	}
+}
+
+static long option_number(const char *value, long min_value, long max_value)
+{
+	char *end;
+	long n;
+
+	errno = 0;
+	n = strtol(value, &end, 10);
+	if (errno || end == value || *end || n < min_value || n > max_value)
+		return -1;
+	return n;
+}
+
+static void usage(FILE *stream, const char *program)
+{
+	fprintf(stream,
+		"Usage: %s -d DEVICE [-i IB_PORT] [-g GID_INDEX] [-c CONNECTIONS]\n"
+		"       [-p TCP_PORT] [-t TIMEOUT_SECONDS] [-b BIND_ADDRESS | SERVER]\n"
+		"       Omit SERVER to listen (default bind address 0.0.0.0).\n"
+		"       Defaults: RDMA port 1, 100 connections, TCP port 7471, timeout 30s.\n"
+		"       Zero connections runs an empty batch without QP warmup.\n"
+		"       RoCE requires -g with a local GID index.\n", program);
+}
+
+int main(int argc, char **argv)
+{
+	struct timing warmup[STEP_COUNT] = {}, timing[STEP_COUNT] = {};
+	const char *device = NULL, *service = "7471", *host, *bind_addr = NULL;
+	struct endpoint ep = {};
+	int port = 1, gid_index = -1, count = 100, seconds = 30;
+	int fd = -1, op, status = EXIT_FAILURE;
+
+	while ((op = getopt(argc, argv, "b:c:d:g:hi:p:t:")) != -1) {
+		switch (op) {
+		case 'b':
+			bind_addr = optarg;
+			break;
+		case 'c':
+			count = option_number(optarg, 0, INT_MAX);
+			if (count < 0)
+				goto invalid;
+			break;
+		case 'd':
+			device = optarg;
+			break;
+		case 'g':
+			gid_index = option_number(optarg, 0, UINT8_MAX);
+			if (gid_index < 0)
+				goto invalid;
+			break;
+		case 'h':
+			usage(stdout, argv[0]);
+			return EXIT_SUCCESS;
+		case 'i':
+			port = option_number(optarg, 1, UINT8_MAX);
+			if (port < 0)
+				goto invalid;
+			break;
+		case 'p':
+			if (option_number(optarg, 1, UINT16_MAX) < 0)
+				goto invalid;
+			service = optarg;
+			break;
+		case 't':
+			seconds = option_number(optarg, 1, INT_MAX);
+			if (seconds < 0)
+				goto invalid;
+			break;
+		default:
+			goto invalid;
+		}
+	}
+	if (!device || argc - optind > 1 || (bind_addr && optind < argc))
+		goto invalid;
+	host = optind < argc ? argv[optind] : NULL;
+	if (open_endpoint(&ep, device, port, gid_index, count))
+		goto out;
+	fd = open_control(host, bind_addr ? bind_addr : "0.0.0.0", service,
+			  seconds);
+	if (fd < 0 || exchange_ports(fd, !!host, &ep))
+		goto out;
+	if (count && run_batch(fd, !!host, &ep, 1, warmup))
+		goto out;
+	if (run_batch(fd, !!host, &ep, count, timing))
+		goto out;
+	show_results(!!host, count, timing);
+	status = EXIT_SUCCESS;
+
+out:
+	if (fd >= 0)
+		close(fd);
+	if (ep.cq)
+		ibv_destroy_cq(ep.cq);
+	if (ep.pd)
+		ibv_dealloc_pd(ep.pd);
+	if (ep.context)
+		ibv_close_device(ep.context);
+	return status;
+
+invalid:
+	usage(stderr, argv[0]);
+	return EXIT_FAILURE;
+}

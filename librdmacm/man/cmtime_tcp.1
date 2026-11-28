@@ -1,0 +1,87 @@
+.\" GPLv2 or OpenIB.org BSD (MIT) See COPYING file
+.TH CMTIME_TCP 1 "" "rdma-core"
+.SH NAME
+cmtime_tcp \- measure RDMA RC queue pair setup using TCP for endpoint exchange
+.SH SYNOPSIS
+.B cmtime_tcp
+.B \-d
+.I device
+.RB [ \-i " rdma_port" ]
+.RB [ \-g " gid_index" ]
+.RB [ \-c " connections" ]
+.RB [ \-p " tcp_port" ]
+.RB [ \-t " timeout_seconds" ]
+.RI [ server " | " "\-b bind_address" ]
+.SH DESCRIPTION
+Run one server and one client. The server listens when no positional
+.I server
+address is supplied. The two processes use a single TCP control connection
+to exchange RDMA port information and the QP numbers and packet sequence
+numbers for a batch of reliable connected (RC) QPs. Each side creates real
+QPs with libibverbs and moves them from RESET through INIT and RTR to RTS.
+.PP
+InfiniBand uses local LID routing by default. Specify a local GID index on
+both sides for InfiniBand with a global routing header. RoCE requires a
+local GID index on each side, with matching RoCE versions and reachable GIDs.
+The benchmark uses the smaller of the two active RDMA port MTUs and P_Key
+table index zero. Use a trusted network for the TCP control connection.
+.PP
+Both sides run a one-QP warmup before each nonempty measured batch.
+The
+.B full connect
+row runs from the start of QP creation until the local side has both moved
+all its QPs to RTS and exchanged a TCP readiness message with its peer.
+TCP control setup, the port information exchange and QP destruction are
+outside that interval. The benchmark measures QP setup and destruction.
+It does not send RDMA traffic.
+.PP
+.B total(us)
+is the batch wall-clock time for a step.
+.B avg/conn
+divides the batch time by the connection count.
+.BR us/conn ", " sum(us) ", " max(us) ", and " min(us)
+describe the individual verbs calls. Rows measured only as a batch show
+zeros in these four columns.
+.SH OPTIONS
+.TP
+.BI \-d " device"
+Local RDMA device name, as shown by
+.BR ibv_devices (1).
+.TP
+.BI \-i " rdma_port"
+Local RDMA port number. Default 1.
+.TP
+.BI \-g " gid_index"
+Local source GID index. Required for RoCE and for InfiniBand ports that
+require a global routing header.
+.TP
+.BI \-c " connections"
+Number of QP pairs in the measured batch. Default 100. Use the same value
+on both peers.
+Zero runs an empty batch, skips QP warmup and reports zero per-connection
+averages. The batch times include empty-loop and TCP synchronization costs.
+.TP
+.BI \-p " tcp_port"
+TCP control port. Default 7471.
+.TP
+.BI \-b " bind_address"
+Address to listen on in server mode. Default 0.0.0.0. Specify an IPv6
+address such as :: to listen on IPv6.
+.TP
+.BI \-t " timeout_seconds"
+Timeout in seconds for a blocking TCP socket operation. Default 30.
+.TP
+.B \-h
+Print usage.
+.SH EXAMPLES
+Set up 100 RoCE QPs, with GID index 3 on the server and 5 on the client:
+.PP
+.nf
+server$ cmtime_tcp -d mlx5_0 -g 3 -b 192.0.2.1 -c 100
+client$ cmtime_tcp -d mlx5_0 -g 5 -c 100 192.0.2.1
+.fi
+.SH SEE ALSO
+.BR cmtime (1),
+.BR ibv_rc_pingpong (1),
+.BR ibv_create_qp (3),
+.BR ibv_modify_qp (3)
