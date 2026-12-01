@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Usage: bash tools/rdma_cmtime_cm_run.sh server|client (start the server first).
+# Required configuration: CONTROLLER_ADDR on both hosts, and BIND_IF or BIND_ADDR on each host.
+# Defaults: COUNT_MIN=2 COUNT_MAX=100 REPEAT=1 SETTLE=10 TIMEOUT_MS=120000.
+# Use BIN to select the benchmark executable rebuilt from this revision.
+# Both sides allocate N new business endpoints per measured batch, with one shared receive queue.
+# Set SYNC_MODE=off for manual synchronization without the separate TCP rendezvous.
+set -euo pipefail
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+exec python3 "$script_dir/cmtime_pair_sweep.py" rdma-cm "$@"

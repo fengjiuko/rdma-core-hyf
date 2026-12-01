@@ -68,6 +68,8 @@ static uint32_t base_qpn = 1000;
 static _Atomic(uint32_t) cur_qpn;
 static uint32_t mimic_qp_delay;
 static bool mimic;
+static bool qp_only;
+static bool shared_receive;
 
 enum step {
 	STEP_FULL_CONNECT,
@@ -154,6 +156,7 @@ static _Atomic(int) completed[STEP_CNT];
 
 static struct ibv_pd *pd;
 static struct ibv_cq *cq;
+static struct ibv_srq *srq;
 
 #define start_perf(c, s)	do { (c)->times[s][0] = gettime_us(); } while (0)
 #define end_perf(c, s)		do { (c)->times[s][1] = gettime_us(); } while (0)
@@ -189,10 +192,13 @@ static void show_perf(void)
 	/* Reporting the 'sum' of the full connect is meaningless */
 	sum[STEP_FULL_CONNECT] = 0;
 
-	if (atomic_load(&cur_qpn) == 0)
+	if (atomic_load(&cur_qpn) == 0) {
+		if (srq)
+			printf("receive_queue     shared\n");
 		printf("qp_conn        %10u\n", num_conns);
-	else
+	} else {
 		printf("cm_conn        %10u\n", num_conns);
+	}
 	printf("threads        %10d\n", num_threads);
 
 	printf("step             avg/conn  total(us)    us/conn    sum(us)    max(us)    min(us)\n");
@@ -370,10 +376,21 @@ static void open_verbs(struct rdma_cm_id *id)
 		exit(EXIT_FAILURE);
 	}
 
-	cq = ibv_create_cq(id->verbs, 1, NULL, NULL, 0);
+	cq = ibv_create_cq(id->verbs, shared_receive ? 2 : 1, NULL, NULL, 0);
 	if (!cq) {
 		perror("ibv_create_cq");
 		exit(EXIT_FAILURE);
+	}
+	if (shared_receive) {
+		struct ibv_srq_init_attr attr = {
+			.attr = { .max_wr = 1, .max_sge = 1 },
+		};
+
+		srq = ibv_create_srq(pd, &attr);
+		if (!srq) {
+			perror("ibv_create_srq");
+			exit(EXIT_FAILURE);
+		}
 	}
 }
 
@@ -392,7 +409,7 @@ static void create_qp(struct work_item *item)
 	attr.qp_context = c;
 	attr.send_cq = cq;
 	attr.recv_cq = cq;
-	attr.srq = NULL;
+	attr.srq = srq;
 	attr.qp_type = IBV_QPT_RC;
 	attr.sq_sig_all = 1;
 
@@ -462,7 +479,7 @@ static void init_conn_param(struct conn *c, struct rdma_conn_param *param)
 	param->flow_control = 0;
 	param->retry_count = 0;
 	param->rnr_retry_count = 0;
-	param->srq = 0;
+	param->srq = c->qp && c->qp->srq;
 	param->qp_num = c->qp ? c->qp->qp_num : atomic_fetch_add(&cur_qpn, 1);
 }
 
@@ -1025,7 +1042,7 @@ static void run_client(void)
 	client_connect();
 	show_perf();
 
-	if (num_peers == 2) {
+	if (num_peers == 2 && !qp_only) {
 		printf("Connect (%d) test - no QPs\n", num_conns);
 		atomic_store(&cur_qpn, base_qpn);
 		mimic_qp_delay = 0;
@@ -1065,7 +1082,7 @@ static void run_server(void)
 	server_connect();
 	show_perf();
 
-	if (num_peers == 2) {
+	if (num_peers == 2 && !qp_only) {
 		printf("Accept (%d) test - no QPs\n", num_conns);
 		atomic_store(&cur_qpn, base_qpn);
 		mimic_qp_delay = 0;
@@ -1135,7 +1152,7 @@ int main(int argc, char **argv)
 	bool socktest = false;
 	int op, ret;
 
-	while ((op = getopt(argc, argv, "B:b:C:c:Lm:n:P:p:q:r:S:t:")) != -1) {
+	while ((op = getopt(argc, argv, "B:b:C:c:Lm:n:P:p:Qq:Rr:S:t:")) != -1) {
 		switch (op) {
 		case 'B':
 			if (src_addr)
@@ -1171,8 +1188,14 @@ int main(int argc, char **argv)
 		case 'p':
 			oob_port = optarg;
 			break;
+		case 'Q':
+			qp_only = true;
+			break;
 		case 'q':
 			base_qpn = (uint32_t) atoi(optarg);
+			break;
+		case 'R':
+			shared_receive = true;
 			break;
 		case 'r':
 			retries = atoi(optarg);
@@ -1196,7 +1219,9 @@ usage:
 			printf("\t[-n num_threads]\n");
 			printf("\t[-P num_peers] total number of peers\n");
 			printf("\t[-p oob_port]\n");
+			printf("\t[-Q] measure only real QPs\n");
 			printf("\t[-q base_qpn]\n");
+			printf("\t[-R] use one shared receive queue for local QPs\n");
 			printf("\t[-r retries]\n");
 			printf("\t[-S] run socket baseline test, 2 peers only\n");
 			printf("\t[-t timeout_ms]\n");
@@ -1204,7 +1229,8 @@ usage:
 		}
 	}
 
-	if (!src_addr || !ctrl_addr || (socktest && num_peers > 2))
+	if (!src_addr || !ctrl_addr || (socktest && num_peers > 2) ||
+	    ((qp_only || shared_receive) && (mimic || socktest)))
 		goto usage;
 
 	hints.ai_port_space = RDMA_PS_TCP;
@@ -1254,9 +1280,12 @@ usage:
 
 	cleanup_oob();
 	wq_cleanup(&wq);
+	ret = srq ? ibv_destroy_srq(srq) : 0;
+	if (ret)
+		fprintf(stderr, "ibv_destroy_srq: %s\n", strerror(ret));
 	free(peers);
 	free(conns);
 	rdma_destroy_event_channel(channel);
 	rdma_freeaddrinfo(rai);
-	return 0;
+	return ret ? EXIT_FAILURE : EXIT_SUCCESS;
 }

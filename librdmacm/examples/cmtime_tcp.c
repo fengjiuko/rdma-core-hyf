@@ -51,6 +51,7 @@ struct endpoint {
 	struct ibv_context *context;
 	struct ibv_pd *pd;
 	struct ibv_cq *cq;
+	struct ibv_srq *srq;
 	struct wire_port local;
 	struct ibv_ah_attr ah;
 	enum ibv_mtu mtu;
@@ -214,7 +215,7 @@ static int exchange(int fd, bool client, const void *local, void *peer,
 }
 
 static int open_endpoint(struct endpoint *ep, const char *device, int port,
-			 int gid_index, unsigned int count)
+			 int gid_index, unsigned int count, bool shared_receive)
 {
 	struct ibv_device **devices, **entry;
 	struct ibv_device_attr device_attr;
@@ -324,10 +325,21 @@ static int open_endpoint(struct endpoint *ep, const char *device, int port,
 		perror("ibv_alloc_pd");
 		return -1;
 	}
-	ep->cq = ibv_create_cq(ep->context, 1, NULL, NULL, 0);
+	ep->cq = ibv_create_cq(ep->context, shared_receive ? 2 : 1, NULL, NULL, 0);
 	if (!ep->cq) {
 		perror("ibv_create_cq");
 		return -1;
+	}
+	if (shared_receive) {
+		struct ibv_srq_init_attr srq_attr = {
+			.attr = { .max_wr = 1, .max_sge = 1 },
+		};
+
+		ep->srq = ibv_create_srq(ep->pd, &srq_attr);
+		if (!ep->srq) {
+			perror("ibv_create_srq");
+			return -1;
+		}
 	}
 	return 0;
 }
@@ -409,6 +421,7 @@ static int run_batch(int fd, bool client, struct endpoint *ep, unsigned int coun
 	const struct ibv_qp_init_attr qp_init = {
 		.send_cq = ep->cq,
 		.recv_cq = ep->cq,
+		.srq = ep->srq,
 		.cap = { .max_send_wr = 1, .max_recv_wr = 1,
 			 .max_send_sge = 1, .max_recv_sge = 1 },
 		.qp_type = IBV_QPT_RC,
@@ -582,9 +595,10 @@ static void usage(FILE *stream, const char *program)
 {
 	fprintf(stream,
 		"Usage: %s -d DEVICE [-i IB_PORT] [-g GID_INDEX] [-c CONNECTIONS]\n"
-		"       [-p TCP_PORT] [-t TIMEOUT_SECONDS] [-b BIND_ADDRESS | SERVER]\n"
+		"       [-R] [-p TCP_PORT] [-t TIMEOUT_SECONDS] [-b BIND_ADDRESS | SERVER]\n"
 		"       Omit SERVER to listen (default bind address 0.0.0.0).\n"
 		"       Defaults: RDMA port 1, 100 connections, TCP port 7471, timeout 30s.\n"
+		"       -R uses one shared receive queue for all local QPs.\n"
 		"       Zero connections runs an empty batch without QP warmup.\n"
 		"       RoCE requires -g with a local GID index.\n", program);
 }
@@ -594,10 +608,11 @@ int main(int argc, char **argv)
 	struct timing warmup[STEP_COUNT] = {}, timing[STEP_COUNT] = {};
 	const char *device = NULL, *service = "7471", *host, *bind_addr = NULL;
 	struct endpoint ep = {};
+	bool shared_receive = false;
 	int port = 1, gid_index = -1, count = 100, seconds = 30;
-	int fd = -1, op, status = EXIT_FAILURE;
+	int fd = -1, op, err, status = EXIT_FAILURE;
 
-	while ((op = getopt(argc, argv, "b:c:d:g:hi:p:t:")) != -1) {
+	while ((op = getopt(argc, argv, "b:c:d:g:hi:p:Rt:")) != -1) {
 		switch (op) {
 		case 'b':
 			bind_addr = optarg;
@@ -628,6 +643,9 @@ int main(int argc, char **argv)
 				goto invalid;
 			service = optarg;
 			break;
+		case 'R':
+			shared_receive = true;
+			break;
 		case 't':
 			seconds = option_number(optarg, 1, INT_MAX);
 			if (seconds < 0)
@@ -640,7 +658,7 @@ int main(int argc, char **argv)
 	if (!device || argc - optind > 1 || (bind_addr && optind < argc))
 		goto invalid;
 	host = optind < argc ? argv[optind] : NULL;
-	if (open_endpoint(&ep, device, port, gid_index, count))
+	if (open_endpoint(&ep, device, port, gid_index, count, shared_receive))
 		goto out;
 	fd = open_control(host, bind_addr ? bind_addr : "0.0.0.0", service,
 			  seconds);
@@ -650,12 +668,21 @@ int main(int argc, char **argv)
 		goto out;
 	if (run_batch(fd, !!host, &ep, count, timing))
 		goto out;
+	if (ep.srq)
+		printf("receive_queue     shared\n");
 	show_results(!!host, count, timing);
 	status = EXIT_SUCCESS;
 
 out:
 	if (fd >= 0)
 		close(fd);
+	if (ep.srq) {
+		err = ibv_destroy_srq(ep.srq);
+		if (err) {
+			fprintf(stderr, "ibv_destroy_srq: %s\n", strerror(err));
+			status = EXIT_FAILURE;
+		}
+	}
 	if (ep.cq)
 		ibv_destroy_cq(ep.cq);
 	if (ep.pd)
