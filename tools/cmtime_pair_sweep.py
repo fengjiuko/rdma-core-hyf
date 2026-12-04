@@ -40,7 +40,7 @@ def required(name):
     return value
 
 
-def benchmark_args(mode, server, timeout_ms, verify):
+def benchmark_args(mode, server, timeout_ms, verify, segment_bytes):
     repo = Path(__file__).resolve().parent.parent
     mode_args = []
     if mode == "rdma-cm":
@@ -60,6 +60,8 @@ def benchmark_args(mode, server, timeout_ms, verify):
         device = env("DEV", "mlx5_0")
         port = number("IB_PORT", 1, 1, 255)
         mode_args = ["-R", "-d", device, "-i", str(port), "-t", str((timeout_ms + 999) // 1000)]
+        if segment_bytes:
+            mode_args += ["--segment-bytes", str(segment_bytes)]
         if env("GID_IDX", 3):
             mode_args += ["-g", str(number("GID_IDX", 3, 0, 255))]
         sync_host = "" if server else required("SERVER_ADDR")
@@ -223,6 +225,7 @@ def run_sweep(mode, role):
     cooldown_every = number("COOLDOWN_EVERY", 20, 0, 1000000)
     cooldown = number("COOLDOWN_S", 60, 0, 3600)
     verify = bool(number("VERIFY", 0, 0, 1)) if mode.startswith("urma") else False
+    segment_bytes = number("SEGMENT_BYTES", 0, 0, 4294967295) if mode == "rdma-tcp" else 0
     default_ms = number("TIMEOUT_S", 120, 1, 3600) * 1000 if mode == "rdma-tcp" else 120000
     timeout_ms = number("TIMEOUT_MS", default_ms, 1, 3600000)
     timeout = number("RUN_TIMEOUT_S", (timeout_ms + 999) // 1000 + 120, 1, 7200)
@@ -241,7 +244,7 @@ def run_sweep(mode, role):
     if not ub and sync_mode == "tcp" and base_id + first <= sync_port < base_id + first + total:
         raise ValueError("SYNC_PORT overlaps the benchmark port range")
 
-    base_cmd, benchmark_host = benchmark_args(mode, server, timeout_ms, verify)
+    base_cmd, benchmark_host = benchmark_args(mode, server, timeout_ms, verify, segment_bytes)
     sync_host = env("SYNC_PEER_IP", benchmark_host)
     if sync_mode == "tcp" and not server and not sync_host:
         raise ValueError("set SYNC_PEER_IP to the server's management IP")
@@ -284,6 +287,8 @@ def run_sweep(mode, role):
         log(f"MODE={mode} ROLE={role} COUNTS={first}..{last} REPEAT={repeat} LOG={logfile}")
         log("RESOURCES per_host: N business endpoints, N send queues, 1 shared receive queue, 1 shared completion queue")
         log(f"SETTLE={settle}s COOLDOWN={cooldown}s/{cooldown_every} VERIFY={int(verify)} SYNC_MODE={sync_mode}")
+        if mode == "rdma-tcp":
+            log(f"SEGMENT_BYTES={segment_bytes}")
         if sync_mode == "off":
             sweep_rounds(log, None, None)
         else:
@@ -293,6 +298,8 @@ def run_sweep(mode, role):
                 with peer.makefile("rb") as reader:
                     plan = (f"plan v1 {mode} {first} {last} {repeat} {base_id} {int(verify)} "
                             f"{settle} {cooldown_every} {cooldown}")
+                    if segment_bytes:
+                        plan += f" {segment_bytes}"
                     send(peer, plan)
                     expect(reader, plan)
                     sweep_rounds(log, peer, reader)
