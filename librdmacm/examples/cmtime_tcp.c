@@ -59,7 +59,8 @@ struct endpoint {
 
 enum step {
 	FULL_CONNECT, CREATE_QP, INIT_QP, EXCHANGE_QP,
-	RTR_QP, RTS_QP, PEER_READY, DESTROY_QP, STEP_COUNT
+	RTR_QP, RTS_QP, PEER_READY, DESTROY_QP,
+	INIT_QP_ATTR, RTR_QP_ATTR, RTS_QP_ATTR, STEP_COUNT
 };
 
 struct timing {
@@ -68,11 +69,18 @@ struct timing {
 	uint64_t min;
 	uint64_t max;
 	unsigned int samples;
+	uint64_t *raw_ns;
 };
 
 static const char *const step_names[STEP_COUNT] = {
 	"full connect", "create qp", "init qp", "exchange qp",
 	"rtr qp", "rts qp", "peer ready", "destroy qp",
+	"init qp attr", "rtr qp attr", "rts qp attr",
+};
+
+static const char *const trace_names[STEP_COUNT] = {
+	"full_connect", "create_qp", "init_qp", "exchange_qp", "rtr_qp",
+	"rts_qp", "peer_ready", "destroy_qp", "init_qp_attr", "rtr_qp_attr", "rts_qp_attr"
 };
 
 static bool empty_gid(const uint8_t *gid)
@@ -378,8 +386,10 @@ static int exchange_ports(int fd, bool client, struct endpoint *ep)
 
 static void record(struct timing *timing, uint64_t start)
 {
-	uint64_t elapsed = gettime_us() - start;
+	uint64_t elapsed = gettime_ns() - start;
 
+	if (timing->raw_ns)
+		timing->raw_ns[timing->samples] = elapsed;
 	if (!timing->samples || elapsed < timing->min)
 		timing->min = elapsed;
 	timing->max = max(timing->max, elapsed);
@@ -391,19 +401,24 @@ static int modify_qps(struct ibv_qp **qps, unsigned int count,
 		      const struct wire_qp *dest, struct ibv_qp_attr *attr,
 		      int mask, struct timing *timing, enum step step)
 {
-	uint64_t start = gettime_us(), sample;
+	uint64_t start = gettime_ns(), sample;
 	unsigned int i;
+	enum step attr_step = step == INIT_QP ? INIT_QP_ATTR :
+			      (step == RTR_QP ? RTR_QP_ATTR : RTS_QP_ATTR);
 	int ret;
 
 	for (i = 0; i < count; i++) {
+		sample = gettime_ns();
+		struct ibv_qp_attr prepared = *attr;
 		if (step == RTR_QP) {
-			attr->dest_qp_num = ntohl(dest[i].qpn);
-			attr->rq_psn = ntohl(dest[i].psn);
+			prepared.dest_qp_num = ntohl(dest[i].qpn);
+			prepared.rq_psn = ntohl(dest[i].psn);
 		} else if (step == RTS_QP) {
-			attr->sq_psn = ntohl(dest[i].psn);
+			prepared.sq_psn = ntohl(dest[i].psn);
 		}
-		sample = gettime_us();
-		ret = ibv_modify_qp(qps[i], attr, mask);
+		record(&timing[attr_step], sample);
+		sample = gettime_ns();
+		ret = ibv_modify_qp(qps[i], &prepared, mask);
 		record(&timing[step], sample);
 		if (ret) {
 			fprintf(stderr, "%s #%u: %s\n", step_names[step],
@@ -411,7 +426,7 @@ static int modify_qps(struct ibv_qp **qps, unsigned int count,
 			return -1;
 		}
 	}
-	timing[step].total = gettime_us() - start;
+	timing[step].total = gettime_ns() - start;
 	return 0;
 }
 
@@ -472,11 +487,11 @@ static int run_batch(int fd, bool client, struct endpoint *ep, unsigned int coun
 		goto out;
 	}
 
-	full_start = start = gettime_us();
+	full_start = start = gettime_ns();
 	for (i = 0; i < count; i++) {
 		struct ibv_qp_init_attr attr = qp_init;
 
-		sample = gettime_us();
+		sample = gettime_ns();
 		qps[i] = ibv_create_qp(ep->pd, &attr);
 		record(&timing[CREATE_QP], sample);
 		if (!qps[i]) {
@@ -486,14 +501,14 @@ static int run_batch(int fd, bool client, struct endpoint *ep, unsigned int coun
 		created++;
 		local[i].qpn = htonl(qps[i]->qp_num);
 	}
-	timing[CREATE_QP].total = gettime_us() - start;
+	timing[CREATE_QP].total = gettime_ns() - start;
 
 	if (modify_qps(qps, count, NULL, &init, IBV_QP_STATE |
 		       IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS,
 		       timing, INIT_QP))
 		goto out;
 
-	start = gettime_us();
+	start = gettime_ns();
 	if (exchange(fd, client, local, peer, count * sizeof(*local))) {
 		perror("Exchange QP endpoints");
 		goto out;
@@ -505,7 +520,7 @@ static int run_batch(int fd, bool client, struct endpoint *ep, unsigned int coun
 			goto out;
 		}
 	}
-	timing[EXCHANGE_QP].total = gettime_us() - start;
+	timing[EXCHANGE_QP].total = gettime_ns() - start;
 
 	if (modify_qps(qps, count, peer, &rtr, IBV_QP_STATE | IBV_QP_AV |
 		       IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
@@ -516,7 +531,7 @@ static int run_batch(int fd, bool client, struct endpoint *ep, unsigned int coun
 		       IBV_QP_MAX_QP_RD_ATOMIC, timing, RTS_QP))
 		goto out;
 
-	start = gettime_us();
+	start = gettime_ns();
 	if (exchange(fd, client, &ready, &peer_ready, sizeof(ready))) {
 		perror("Exchange QP ready status");
 		goto out;
@@ -525,7 +540,7 @@ static int run_batch(int fd, bool client, struct endpoint *ep, unsigned int coun
 		fprintf(stderr, "Unexpected QP ready status\n");
 		goto out;
 	}
-	sample = gettime_us();
+	sample = gettime_ns();
 	timing[FULL_CONNECT].total = sample - full_start;
 	timing[PEER_READY].total = sample - start;
 	ret = 0;
@@ -533,9 +548,9 @@ static int run_batch(int fd, bool client, struct endpoint *ep, unsigned int coun
 out:
 	if (ret)
 		shutdown(fd, SHUT_RDWR);
-	start = gettime_us();
+	start = gettime_ns();
 	for (i = 0; i < created; i++) {
-		sample = gettime_us();
+		sample = gettime_ns();
 		err = ibv_destroy_qp(qps[i]);
 		record(&timing[DESTROY_QP], sample);
 		if (err) {
@@ -544,7 +559,7 @@ out:
 			ret = -1;
 		}
 	}
-	timing[DESTROY_QP].total = gettime_us() - start;
+	timing[DESTROY_QP].total = gettime_ns() - start;
 	free(peer);
 	free(local);
 	free(qps);
@@ -561,22 +576,40 @@ out:
 	return ret;
 }
 
-static void show_results(bool client, unsigned int count, struct timing *timing)
+static void show_results(bool client, unsigned int count, bool shared_receive, struct timing *timing)
 {
 	int i;
 
 	printf("%s TCP-coordinated RC QP results:\n", client ? "Client" : "Server");
 	printf("qp_conn        %10u\n", count);
 	printf("step             avg/conn  total(us)    us/conn    sum(us)    max(us)    min(us)\n");
-	for (i = 0; i < STEP_COUNT; i++) {
+	for (i = 0; i < INIT_QP_ATTR; i++) {
 		struct timing *t = &timing[i];
 
 		printf("%-13s  %10" PRIu64 " %10" PRIu64 " %10" PRIu64
 		       " %10" PRIu64 " %10" PRIu64 " %10" PRIu64 "\n",
-		       step_names[i], count ? t->total / count : 0, t->total,
-		       t->samples ? t->sum / t->samples : 0, t->sum,
-		       t->max, t->min);
+		       step_names[i], count ? t->total / count / 1000 : 0, t->total / 1000,
+		       t->samples ? t->sum / t->samples / 1000 : 0, t->sum / 1000,
+		       t->max / 1000, t->min / 1000);
 	}
+	printf("timing_begin version=1 stack=rdma mode=tcp role=%s group=qp_conn connections=%u"
+	       " tp_aware=0 segment_bytes=0 shared_receive=%u threads=1\n",
+	       client ? "client" : "server", count, shared_receive);
+	for (i = 0; i < STEP_COUNT; i++) {
+		struct timing *t = &timing[i];
+		for (unsigned int j = 0; t->raw_ns && j < t->samples; j++) {
+			if (j % 128 == 0)
+				printf("stage_samples_ns %s", trace_names[i]);
+			printf(" %" PRIu64, t->raw_ns[j]);
+			if ((j + 1) % 128 == 0 || j + 1 == t->samples)
+				putchar('\n');
+		}
+	}
+	printf("stage_batch_ns full_connect %" PRIu64 "\n", timing[FULL_CONNECT].total);
+	printf("stage_batch_ns batch_ready %" PRIu64 "\n", timing[FULL_CONNECT].total);
+	printf("stage_batch_ns exchange_qp %" PRIu64 "\n", timing[EXCHANGE_QP].total);
+	printf("stage_batch_ns peer_ready %" PRIu64 "\n", timing[PEER_READY].total);
+	printf("timing_end status=ok\n");
 }
 
 static long option_number(const char *value, long min_value, long max_value)
@@ -606,6 +639,7 @@ static void usage(FILE *stream, const char *program)
 int main(int argc, char **argv)
 {
 	struct timing warmup[STEP_COUNT] = {}, timing[STEP_COUNT] = {};
+	uint64_t *raw_samples = NULL;
 	const char *device = NULL, *service = "7471", *host, *bind_addr = NULL;
 	struct endpoint ep = {};
 	bool shared_receive = false;
@@ -666,14 +700,22 @@ int main(int argc, char **argv)
 		goto out;
 	if (count && run_batch(fd, !!host, &ep, 1, warmup))
 		goto out;
+	raw_samples = calloc((size_t)STEP_COUNT * (count ? count : 1), sizeof(*raw_samples));
+	if (!raw_samples) {
+		perror("Allocate timing samples");
+		goto out;
+	}
+	for (int i = 0; i < STEP_COUNT; i++)
+		timing[i].raw_ns = raw_samples + (size_t)i * count;
 	if (run_batch(fd, !!host, &ep, count, timing))
 		goto out;
 	if (ep.srq)
 		printf("receive_queue     shared\n");
-	show_results(!!host, count, timing);
+	show_results(!!host, count, shared_receive, timing);
 	status = EXIT_SUCCESS;
 
 out:
+	free(raw_samples);
 	if (fd >= 0)
 		close(fd);
 	if (ep.srq) {

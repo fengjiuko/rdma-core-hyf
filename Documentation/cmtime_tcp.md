@@ -152,3 +152,25 @@ verbs 调用样本。`full connect`、`exchange qp` 和 `peer ready`
 TCP 管理连接、共享 PD/CQ 初始化、预热和销毁都在 `full connect`
 计时之外。该工具验证 QP API 状态转换及双端就绪流程，数据收发验证
 可使用仓库中的 `ibv_rc_pingpong`。
+
+## 统一阶段样本
+
+`cmtime_tcp` 与 CM 工具 `cmtime` 在正式结果表后输出 `timing_begin version=1`
+及 `timing_end` 结果块。`stage_samples_ns` 保存逐次纳秒样本，
+`stage_batch_ns` 保存整批窗口。元数据包括模式、端别、真实或模拟 QP 结果组、
+连接数、共享接收队列设置与线程数。样本输出在测量结束后执行。
+
+TCP 路径分别测量 INIT/RTR/RTS 属性准备及 `ibv_modify_qp`。
+属性准备覆盖模板复制与连接参数填写，CM 对应阶段执行 `rdma_init_qp_attr`。
+三个属性准备阶段在结构化结果中使用 `init_qp_attr`、`rtr_qp_attr`、`rts_qp_attr`。
+原有 init/rtr/rts 行的阶段墙钟仍覆盖各自循环，含属性准备和统计操作。
+
+两种模式都输出 `peer_ready` 和 `batch_ready`。
+TCP 的 batch_ready 与原 full connect 同边界。
+CM 的 batch_ready 从业务 QP 创建开始，到本端完成连接且最终 OOB CONNECT
+确认结束。CM 客户端原 full connect 从 CM ID 创建开始，先于最终确认结束。
+因此按统一起止点比较时选择 batch_ready，并独立分析寻址与路由解析。
+
+CM 的 cm_connect 是包含内部操作的异步窗口，客户端在其中执行 RTR/RTS
+属性准备、状态转换和 establish。服务端从 CONNECT_REQUEST 到 ESTABLISHED，
+包含本端 QP 创建与配置。总窗口与子步骤分别记录，使用时按包含关系组织。

@@ -70,6 +70,7 @@ static uint32_t mimic_qp_delay;
 static bool mimic;
 static bool qp_only;
 static bool shared_receive;
+static bool socktest;
 
 enum step {
 	STEP_FULL_CONNECT,
@@ -133,6 +134,7 @@ struct conn {
 	enum step next_step;
 
 	uint64_t times[STEP_CNT][2];
+	uint64_t trace_ns[STEP_CNT][2];
 	int retries;
 	bool server_disconnected;
 };
@@ -148,6 +150,10 @@ static struct peer_info *peers;
 static struct conn *conns;
 static int conn_index;
 static uint64_t times[STEP_CNT][2];
+static uint64_t trace_ns[STEP_CNT][2];
+static _Atomic(uint64_t) endpoint_start_ns;
+static uint64_t endpoint_ready_ns;
+static uint64_t init_sync_ns, peer_ready_ns;
 static uint32_t num_conns = 100;
 static int num_threads = 1;
 static _Atomic(int) disc_events;
@@ -158,11 +164,56 @@ static struct ibv_pd *pd;
 static struct ibv_cq *cq;
 static struct ibv_srq *srq;
 
-#define start_perf(c, s)	do { (c)->times[s][0] = gettime_us(); } while (0)
-#define end_perf(c, s)		do { (c)->times[s][1] = gettime_us(); } while (0)
-#define start_time(s)		do { times[s][0] = gettime_us(); } while (0)
-#define end_time(s)		do { times[s][1] = gettime_us(); } while (0)
+#define start_perf(c, s) do { enum step trace_step = (s); \
+	(c)->trace_ns[trace_step][0] = gettime_ns(); \
+	(c)->times[trace_step][0] = (c)->trace_ns[trace_step][0] / 1000; } while (0)
+#define end_perf(c, s) do { enum step trace_step = (s); \
+	(c)->trace_ns[trace_step][1] = gettime_ns(); \
+	(c)->times[trace_step][1] = (c)->trace_ns[trace_step][1] / 1000; } while (0)
+#define start_time(s) do { trace_ns[s][0] = gettime_ns(); \
+	times[s][0] = trace_ns[s][0] / 1000; } while (0)
+#define end_time(s) do { trace_ns[s][1] = gettime_ns(); \
+	times[s][1] = trace_ns[s][1] / 1000; } while (0)
 
+static const char *const trace_names[STEP_CNT] = {
+	"full_connect", "create_id", "bind_addr", "resolve_addr", "resolve_route", "create_qp",
+	"init_qp_attr", "init_qp", "rtr_qp_attr", "rtr_qp", "rts_qp_attr", "rts_qp",
+	"cm_connect", "establish", "disconnect", "destroy_id", "destroy_qp"
+};
+
+static void show_trace(void)
+{
+	const char *group = socktest ? "socket" :
+		(atomic_load(&cur_qpn) == 0 ? "qp_conn" : "cm_conn");
+	printf("timing_begin version=1 stack=rdma mode=%s role=%s group=%s connections=%u"
+	       " tp_aware=0 segment_bytes=0 shared_receive=%u threads=%d\n", socktest ? "socket" : "cm",
+	       role == role_connect ? "client" : "server", group, num_conns, srq != NULL, num_threads);
+	for (int step = 0; step < STEP_CNT; step++) {
+		unsigned int n = 0;
+		for (uint32_t c = 0; c < num_conns; c++) {
+			uint64_t *t = conns[c].trace_ns[step];
+			if (!t[0] || !t[1])
+				continue;
+			if (n % 128 == 0)
+				printf("stage_samples_ns %s", trace_names[step]);
+			printf(" %" PRIu64, t[1] - t[0]);
+			if (++n % 128 == 0)
+				putchar('\n');
+		}
+		if (n % 128 != 0)
+			putchar('\n');
+	}
+	if (trace_ns[STEP_FULL_CONNECT][0] && trace_ns[STEP_FULL_CONNECT][1])
+		printf("stage_batch_ns full_connect %" PRIu64 "\n",
+		       trace_ns[STEP_FULL_CONNECT][1] - trace_ns[STEP_FULL_CONNECT][0]);
+	if (atomic_load(&endpoint_start_ns) && endpoint_ready_ns) {
+		printf("stage_batch_ns batch_ready %" PRIu64 "\n",
+		       endpoint_ready_ns - atomic_load(&endpoint_start_ns));
+		printf("stage_batch_ns sync_init %" PRIu64 "\n", init_sync_ns);
+		printf("stage_batch_ns peer_ready %" PRIu64 "\n", peer_ready_ns);
+	}
+	printf("timing_end status=ok\n");
+}
 
 static void show_perf(void)
 {
@@ -210,6 +261,7 @@ static void show_perf(void)
 		       step_str[i], diff / num_conns, diff,
 		       sum[i] / num_conns, sum[i], max[i], min[i]);
 	}
+	show_trace();
 }
 
 static void sock_listen(int *listen_sock, int backlog)
@@ -420,6 +472,8 @@ static void create_qp(struct work_item *item)
 	attr.cap.max_inline_data = 0;
 
 	start_perf(c, STEP_CREATE_QP);
+	uint64_t expected = 0;
+	atomic_compare_exchange_strong(&endpoint_start_ns, &expected, c->trace_ns[STEP_CREATE_QP][0]);
 	if (atomic_load(&cur_qpn) == 0) {
 		c->qp = ibv_create_qp(pd, &attr);
 		if (!c->qp) {
@@ -609,6 +663,7 @@ static void cma_handler(struct rdma_cm_id *id, struct rdma_cm_event *event)
 		c = &conns[conn_index++];
 		c->id = id;
 		c->server_disconnected = false;
+		start_perf(c, STEP_CONNECT);
 		id->context = c;
 		wq_insert(&wq, &c->work, req_handler);
 		break;
@@ -616,6 +671,8 @@ static void cma_handler(struct rdma_cm_id *id, struct rdma_cm_event *event)
 		wq_insert(&wq, &c->work, connect_response);
 		break;
 	case RDMA_CM_EVENT_ESTABLISHED:
+		if (role == role_listen)
+			end_perf(c, STEP_CONNECT);
 		if (atomic_fetch_add(&completed[STEP_CONNECT], 1) >=
 		    num_conns - 1)
 			end_time(STEP_CONNECT);
@@ -874,6 +931,9 @@ static void reset_test(void)
 	atomic_store(&disc_events, 0);
 
 	memset(times, 0, sizeof times);
+	memset(trace_ns, 0, sizeof trace_ns);
+	atomic_store(&endpoint_start_ns, 0);
+	endpoint_ready_ns = init_sync_ns = peer_ready_ns = 0;
 	memset(conns, 0, sizeof(*conns) * num_conns);
 
 	if (role == role_connect)
@@ -899,14 +959,20 @@ static void server_disconnect_timeout(void)
 
 static void server_connect(void)
 {
+	uint64_t sync_start;
 	reset_test();
 
+	sync_start = gettime_ns();
 	do_sync(STEP_INIT_QP);
+	init_sync_ns = gettime_ns() - sync_start;
 
 	while (atomic_load(&completed[STEP_CONNECT]) < num_conns)
 		sched_yield();
 
+	sync_start = gettime_ns();
 	do_sync(STEP_CONNECT);
+	endpoint_ready_ns = gettime_ns();
+	peer_ready_ns = endpoint_ready_ns - sync_start;
 
 	uint64_t start_time = gettime_us();
 
@@ -927,6 +993,7 @@ static void server_connect(void)
 static void client_connect(void)
 {
 	uint32_t i;
+	uint64_t sync_start;
 	int ret;
 
 	reset_test();
@@ -966,6 +1033,7 @@ static void client_connect(void)
 
 	printf("\tCreating QPs\n");
 	start_time(STEP_CREATE_QP);
+	atomic_store(&endpoint_start_ns, trace_ns[STEP_CREATE_QP][0]);
 	for (i = 0; i < num_conns; i++)
 		wq_insert(&wq, &conns[i].work, create_qp);
 
@@ -984,7 +1052,9 @@ static void client_connect(void)
 		sched_yield();
 	end_time(STEP_INIT_QP);
 
+	sync_start = gettime_ns();
 	do_sync(STEP_INIT_QP);
+	init_sync_ns = gettime_ns() - sync_start;
 
 	printf("\tConnecting\n");
 	start_time(STEP_CONNECT);
@@ -996,7 +1066,10 @@ static void client_connect(void)
 	end_time(STEP_CONNECT);
 	end_time(STEP_FULL_CONNECT);
 
+	sync_start = gettime_ns();
 	do_sync(STEP_CONNECT);
+	endpoint_ready_ns = gettime_ns();
+	peer_ready_ns = endpoint_ready_ns - sync_start;
 
 	printf("\tDisconnecting\n");
 	start_time(STEP_DISCONNECT);
@@ -1149,7 +1222,6 @@ static char *get_src_addr(char *ifa_name)
 int main(int argc, char **argv)
 {
 	pthread_t event_thread;
-	bool socktest = false;
 	int op, ret;
 
 	while ((op = getopt(argc, argv, "B:b:C:c:Lm:n:P:p:Qq:Rr:S:t:")) != -1) {
