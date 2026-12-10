@@ -24,6 +24,7 @@
 
 #define PROTOCOL_MAGIC 0x434d5431 /* CMT1 */
 #define SEGMENT_PROTOCOL_MAGIC 0x434d5432 /* CMT2 */
+#define SHARED_SEGMENT_PROTOCOL_MAGIC 0x434d5433 /* CMT3 */
 #define QP_FIELD_MAX 0xffffff
 #define SEGMENT_ACCESS (IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_WRITE)
 
@@ -72,6 +73,7 @@ struct endpoint {
 	struct ibv_ah_attr ah;
 	enum ibv_mtu mtu;
 	uint32_t segment_bytes;
+	bool seg_pre_qp;
 	size_t page_size;
 };
 
@@ -349,7 +351,8 @@ static int open_endpoint(struct endpoint *ep, const char *device, int port,
 	}
 
 	ep->ah.port_num = port;
-	ep->local.magic = htonl(ep->segment_bytes ? SEGMENT_PROTOCOL_MAGIC : PROTOCOL_MAGIC);
+	ep->local.magic = htonl(!ep->segment_bytes ? PROTOCOL_MAGIC :
+		(ep->seg_pre_qp ? SEGMENT_PROTOCOL_MAGIC : SHARED_SEGMENT_PROTOCOL_MAGIC));
 	ep->local.count = htonl(count);
 	ep->local.addressing = htonl(addressing);
 	ep->local.mtu = htonl(attr.active_mtu);
@@ -436,7 +439,7 @@ static void record(struct timing *timing, uint64_t start)
 }
 
 static int prepare_segments(struct endpoint *ep, struct local_segment *segments,
-			    unsigned int count, struct timing *timing)
+			    unsigned int count, uint32_t segment_length, struct timing *timing)
 {
 	uint64_t start, sample;
 	unsigned int i;
@@ -445,7 +448,7 @@ static int prepare_segments(struct endpoint *ep, struct local_segment *segments,
 	start = gettime_ns();
 	for (i = 0; i < count; i++) {
 		sample = gettime_ns();
-		err = posix_memalign(&segments[i].buffer, ep->page_size, ep->segment_bytes);
+		err = posix_memalign(&segments[i].buffer, ep->page_size, segment_length);
 		record(&timing[ALLOC_SEG_BUFFER], sample);
 		if (err) {
 			fprintf(stderr, "posix_memalign #%u: %s\n", i + 1, strerror(err));
@@ -457,7 +460,7 @@ static int prepare_segments(struct endpoint *ep, struct local_segment *segments,
 	start = gettime_ns();
 	for (i = 0; i < count; i++) {
 		sample = gettime_ns();
-		memset(segments[i].buffer, 0, ep->segment_bytes);
+		memset(segments[i].buffer, 0, segment_length);
 		record(&timing[INIT_SEG_BUFFER], sample);
 	}
 	timing[INIT_SEG_BUFFER].total = gettime_ns() - start;
@@ -465,7 +468,7 @@ static int prepare_segments(struct endpoint *ep, struct local_segment *segments,
 	start = gettime_ns();
 	for (i = 0; i < count; i++) {
 		sample = gettime_ns();
-		segments[i].mr = ibv_reg_mr(ep->pd, segments[i].buffer, ep->segment_bytes,
+		segments[i].mr = ibv_reg_mr(ep->pd, segments[i].buffer, segment_length,
 					  IBV_ACCESS_LOCAL_WRITE | SEGMENT_ACCESS);
 		record(&timing[REGISTER_MR], sample);
 		if (!segments[i].mr) {
@@ -580,6 +583,7 @@ static int run_batch(int fd, bool client, struct endpoint *ep, unsigned int coun
 		.cap = { .max_send_wr = 1, .max_recv_wr = 1,
 			 .max_send_sge = 1, .max_recv_sge = 1 },
 		.qp_type = IBV_QPT_RC,
+		.sq_sig_all = 1,
 	};
 	struct ibv_qp_attr init = {
 		.qp_state = IBV_QPS_INIT,
@@ -605,10 +609,19 @@ static int run_batch(int fd, bool client, struct endpoint *ep, unsigned int coun
 	struct local_segment *segments = NULL;
 	struct wire_segment *local_segments = NULL, *peer_segments = NULL;
 	unsigned int i, created = 0;
+	unsigned int segment_count = ep->segment_bytes && count ? (ep->seg_pre_qp ? count : 1) : 0;
+	uint32_t segment_length = ep->segment_bytes;
 	uint64_t full_start, start, sample;
 	uint8_t ready = 1, peer_ready;
 	int ret = -1, err;
 
+	if (segment_count && !ep->seg_pre_qp) {
+		if (count > UINT32_MAX / ep->segment_bytes) {
+			fprintf(stderr, "Shared MR length exceeds wire format limit\n");
+			return -1;
+		}
+		segment_length *= count;
+	}
 	/* Allocate one entry for an empty batch to keep calloc(0) portable. */
 	qps = calloc(count ? count : 1, sizeof(*qps));
 	local = calloc(count ? count : 1, sizeof(*local));
@@ -618,9 +631,9 @@ static int run_batch(int fd, bool client, struct endpoint *ep, unsigned int coun
 		goto out;
 	}
 	if (ep->segment_bytes && count) {
-		segments = calloc(count, sizeof(*segments));
-		local_segments = calloc(count, sizeof(*local_segments));
-		peer_segments = calloc(count, sizeof(*peer_segments));
+		segments = calloc(segment_count, sizeof(*segments));
+		local_segments = calloc(segment_count, sizeof(*local_segments));
+		peer_segments = calloc(segment_count, sizeof(*peer_segments));
 		if (!segments || !local_segments || !peer_segments) {
 			perror("Allocate MR batch descriptors");
 			goto out;
@@ -656,7 +669,7 @@ static int run_batch(int fd, bool client, struct endpoint *ep, unsigned int coun
 	timing[CREATE_QP].total = gettime_ns() - start;
 
 	if (segments) {
-		if (prepare_segments(ep, segments, count, timing))
+		if (prepare_segments(ep, segments, segment_count, segment_length, timing))
 			goto out;
 		start = gettime_ns();
 		if (exchange(fd, client, &ready, &peer_ready, sizeof(ready))) {
@@ -669,7 +682,7 @@ static int run_batch(int fd, bool client, struct endpoint *ep, unsigned int coun
 		}
 		timing[SYNC_REGISTER_SEG].total = gettime_ns() - start;
 		if (exchange_segments(fd, client, segments, local_segments, peer_segments,
-				      count, ep->segment_bytes, timing))
+				      segment_count, segment_length, timing))
 			goto out;
 	}
 
@@ -730,7 +743,7 @@ out:
 		}
 	}
 	timing[DESTROY_QP].total = gettime_ns() - start;
-	if (segments && release_segments(segments, count, timing))
+	if (segments && release_segments(segments, segment_count, timing))
 		ret = -1;
 	free(peer_segments);
 	free(local_segments);
@@ -752,7 +765,7 @@ out:
 }
 
 static void show_results(bool client, unsigned int count, bool shared_receive,
-			 uint32_t segment_bytes, struct timing *timing)
+			 uint32_t segment_bytes, bool seg_pre_qp, struct timing *timing)
 {
 	int i;
 
@@ -771,8 +784,15 @@ static void show_results(bool client, unsigned int count, bool shared_receive,
 		       t->max / 1000, t->min / 1000);
 	}
 	printf("timing_begin version=1 stack=rdma mode=tcp role=%s group=qp_conn connections=%u"
-	       " tp_aware=0 segment_bytes=%" PRIu32 " shared_receive=%u threads=1\n",
-	       client ? "client" : "server", count, segment_bytes, shared_receive);
+	       " tp_aware=0 segment_bytes=%" PRIu32 " shared_receive=%u threads=1"
+	       " seg_pre_jetty=%u token_id_mode=none\n",
+	       client ? "client" : "server", count, segment_bytes, shared_receive, segment_bytes && seg_pre_qp);
+	printf("timing_method sample_mean=sum_of_samples/sample_count batch_amortized=batch_wall/connections\n");
+	printf("resource_config values=requested transport=rc send_depth=1 receive_depth=1 cq_depth=%u max_sge=1 inline_bytes=0 sq_sig_all=1 retry_count=7 rnr_retry=7 qp_timeout=14 warmup_connections=%u\n",
+	       shared_receive ? 2 : 1, count ? 1 : 0);
+	printf("segment_plan segments=%u bytes_per_segment=%" PRIu64 " token_allocations=0 token_api=none\n",
+	       segment_bytes && count ? (seg_pre_qp ? count : 1) : 0,
+	       (uint64_t)segment_bytes * (seg_pre_qp ? 1 : count));
 	for (i = 0; i < STEP_COUNT; i++) {
 		struct timing *t = &timing[i];
 		for (unsigned int j = 0; t->raw_ns && j < t->samples; j++) {
@@ -813,20 +833,22 @@ static void usage(FILE *stream, const char *program)
 	fprintf(stream,
 		"Usage: %s -d DEVICE [-i IB_PORT] [-g GID_INDEX] [-c CONNECTIONS]\n"
 		"       [-R] [-p TCP_PORT] [-t TIMEOUT_SECONDS] [-b BIND_ADDRESS | SERVER]\n"
-		"       [--segment-bytes BYTES]\n"
+		"       [--segment-bytes BYTES] [--seg-pre-qp]\n"
 		"       Omit SERVER to listen (default bind address 0.0.0.0).\n"
 		"       Defaults: RDMA port 1, 100 connections, TCP port 7471, timeout 30s.\n"
 		"       -R uses one shared receive queue for all local QPs.\n"
-		"       --segment-bytes registers one buffer per QP and exchanges MR descriptors (default 0).\n"
+		"       --segment-bytes registers one shared MR of BYTES * CONNECTIONS (default 0).\n"
+		"       --seg-pre-qp registers one MR of BYTES per QP (legacy layout).\n"
 		"       Zero connections runs an empty batch without QP warmup.\n"
 		"       RoCE requires -g with a local GID index.\n", program);
 }
 
 int main(int argc, char **argv)
 {
-	enum { OPT_SEGMENT_BYTES = 256 };
+	enum { OPT_SEGMENT_BYTES = 256, OPT_SEG_PRE_QP };
 	static const struct option options[] = {
 		{ "segment-bytes", required_argument, NULL, OPT_SEGMENT_BYTES },
+		{ "seg-pre-qp", no_argument, NULL, OPT_SEG_PRE_QP },
 		{}
 	};
 	struct timing warmup[STEP_COUNT] = {}, timing[STEP_COUNT] = {};
@@ -883,12 +905,21 @@ int main(int argc, char **argv)
 				goto invalid;
 			ep.segment_bytes = segment_bytes;
 			break;
+		case OPT_SEG_PRE_QP:
+			ep.seg_pre_qp = true;
+			break;
 		default:
 			goto invalid;
 		}
 	}
 	if (!device || argc - optind > 1 || (bind_addr && optind < argc))
 		goto invalid;
+	if (ep.seg_pre_qp && !ep.segment_bytes)
+		goto invalid;
+	if (ep.segment_bytes && !ep.seg_pre_qp && (uint32_t)count > UINT32_MAX / ep.segment_bytes) {
+		fprintf(stderr, "Shared MR length exceeds wire format limit\n");
+		goto invalid;
+	}
 	if (ep.segment_bytes) {
 		long page_size = sysconf(_SC_PAGESIZE);
 
@@ -918,7 +949,7 @@ int main(int argc, char **argv)
 		goto out;
 	if (ep.srq)
 		printf("receive_queue     shared\n");
-	show_results(!!host, count, shared_receive, ep.segment_bytes, timing);
+	show_results(!!host, count, shared_receive, ep.segment_bytes, ep.seg_pre_qp, timing);
 	status = EXIT_SUCCESS;
 
 out:

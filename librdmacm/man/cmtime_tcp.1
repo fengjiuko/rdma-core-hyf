@@ -11,6 +11,9 @@ cmtime_tcp \- measure RDMA RC queue pair setup using TCP for endpoint exchange
 .RB [ \-c " connections" ]
 .RB [ \-p " tcp_port" ]
 .RB [ \-t " timeout_seconds" ]
+.RB [ \-R ]
+.RB [ \-\-segment-bytes " bytes" ]
+.RB [ \-\-seg-pre-qp ]
 .RI [ server " | " "\-b bind_address" ]
 .SH DESCRIPTION
 Run one server and one client. The server listens when no positional
@@ -27,6 +30,10 @@ The benchmark uses the smaller of the two active RDMA port MTUs and P_Key
 table index zero. Use a trusted network for the TCP control connection.
 .PP
 Both sides run a one-QP warmup before each nonempty measured batch.
+With business memory enabled, the measured batch registers one shared MR
+of bytes times connections, or one MR of bytes per QP with --seg-pre-qp.
+Memory allocation, initialization, registration and descriptor exchange
+are included in full connect; deregistration and release follow QP teardown.
 The
 .B full connect
 row runs from the start of QP creation until the local side has both moved
@@ -42,6 +49,9 @@ divides the batch time by the connection count.
 .BR us/conn ", " sum(us) ", " max(us) ", and " min(us)
 describe the individual verbs calls. Rows measured only as a batch show
 zeros in these four columns.
+In shared MR mode, us/conn for memory rows uses the actual call count of one.
+Versioned stage_samples_ns and stage_batch_ns records preserve these distinct
+sample scopes for reporting.
 .SH OPTIONS
 .TP
 .BI \-d " device"
@@ -70,6 +80,17 @@ address such as :: to listen on IPv6.
 .TP
 .BI \-t " timeout_seconds"
 Timeout in seconds for a blocking TCP socket operation. Default 30.
+.TP
+.B \-R
+Use one shared receive queue, depth one, and one shared CQ, depth two.
+.TP
+.BI \-\-segment-bytes " bytes"
+Enable business memory with this per-connection byte budget. Default zero.
+The default is a shared MR; its total length must fit uint32.
+.TP
+.B \-\-seg-pre-qp
+Register a separate MR per QP, reproducing the legacy layout.
+Requires nonzero --segment-bytes. Both peers must use the same layout.
 .TP
 .B \-h
 Print usage.

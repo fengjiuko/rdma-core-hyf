@@ -90,6 +90,10 @@ enum step {
 	STEP_DISCONNECT,
 	STEP_DESTROY_ID,
 	STEP_DESTROY_QP,
+	STEP_CONNECT_CALL,
+	STEP_ACCEPT_CALL,
+	STEP_REQUEST_QUEUE,
+	STEP_RESPONSE_QUEUE,
 	STEP_CNT
 };
 
@@ -110,7 +114,11 @@ static const char *step_str[] = {
 	"establish",
 	"disconnect",
 	"destroy id",
-	"destroy qp"
+	"destroy qp",
+	"connect call",
+	"accept call",
+	"request queue",
+	"response queue"
 };
 
 enum peer_role {
@@ -178,7 +186,8 @@ static struct ibv_srq *srq;
 static const char *const trace_names[STEP_CNT] = {
 	"full_connect", "create_id", "bind_addr", "resolve_addr", "resolve_route", "create_qp",
 	"init_qp_attr", "init_qp", "rtr_qp_attr", "rtr_qp", "rts_qp_attr", "rts_qp",
-	"cm_connect", "establish", "disconnect", "destroy_id", "destroy_qp"
+	"cm_connect", "establish", "disconnect", "destroy_id", "destroy_qp",
+	"cm_connect_call", "cm_accept_call", "cm_request_queue", "cm_response_queue"
 };
 
 static void show_trace(void)
@@ -206,6 +215,13 @@ static void show_trace(void)
 	if (trace_ns[STEP_FULL_CONNECT][0] && trace_ns[STEP_FULL_CONNECT][1])
 		printf("stage_batch_ns full_connect %" PRIu64 "\n",
 		       trace_ns[STEP_FULL_CONNECT][1] - trace_ns[STEP_FULL_CONNECT][0]);
+	if (trace_ns[STEP_CONNECT][0] && trace_ns[STEP_CONNECT][1])
+		printf("stage_batch_ns cm_connect %" PRIu64 "\n",
+		       trace_ns[STEP_CONNECT][1] - trace_ns[STEP_CONNECT][0]);
+	printf("timing_method sample_mean=sum_of_samples/sample_count batch_amortized=batch_wall/connections\n");
+	if (!socktest)
+		printf("resource_config values=requested transport=rc send_depth=1 receive_depth=1 cq_depth=%u max_sge=1 inline_bytes=0 sq_sig_all=1 retry_count=0 rnr_retry=0 warmup_connections=%u\n",
+		       shared_receive ? 2 : 1, role == role_connect ? num_listeners : num_peers - num_listeners);
 	if (atomic_load(&endpoint_start_ns) && endpoint_ready_ns) {
 		printf("stage_batch_ns batch_ready %" PRIu64 "\n",
 		       endpoint_ready_ns - atomic_load(&endpoint_start_ns));
@@ -545,7 +561,9 @@ static void connect_qp(struct conn *c)
 	init_conn_param(c, &conn_param);
 
 	start_perf(c, STEP_CONNECT);
+	start_perf(c, STEP_CONNECT_CALL);
 	ret = rdma_connect(c->id, &conn_param);
+	end_perf(c, STEP_CONNECT_CALL);
 	if (ret) {
 		perror("rdma_connect");
 		exit(EXIT_FAILURE);
@@ -585,6 +603,7 @@ static void resolve_route(struct work_item *item)
 static void connect_response(struct work_item *item)
 {
 	struct conn *c = container_of(item, struct conn, work);
+	end_perf(c, STEP_RESPONSE_QUEUE);
 
 	modify_qp(c, IBV_QPS_RTR, STEP_RTR_QP_ATTR);
 	modify_qp(c, IBV_QPS_RTS, STEP_RTS_QP_ATTR);
@@ -604,13 +623,16 @@ static void req_handler(struct work_item *item)
 	struct rdma_conn_param conn_param;
 	int ret;
 
+	end_perf(c, STEP_REQUEST_QUEUE);
 	create_qp(&c->work);
 	modify_qp(c, IBV_QPS_INIT, STEP_INIT_QP_ATTR);
 	modify_qp(c, IBV_QPS_RTR, STEP_RTR_QP_ATTR);
 	modify_qp(c, IBV_QPS_RTS, STEP_RTS_QP_ATTR);
 
 	init_conn_param(c, &conn_param);
+	start_perf(c, STEP_ACCEPT_CALL);
 	ret = rdma_accept(c->id, &conn_param);
+	end_perf(c, STEP_ACCEPT_CALL);
 	if (ret) {
 		perror("failure accepting");
 		exit(EXIT_FAILURE);
@@ -665,9 +687,11 @@ static void cma_handler(struct rdma_cm_id *id, struct rdma_cm_event *event)
 		c->server_disconnected = false;
 		start_perf(c, STEP_CONNECT);
 		id->context = c;
+		start_perf(c, STEP_REQUEST_QUEUE);
 		wq_insert(&wq, &c->work, req_handler);
 		break;
 	case RDMA_CM_EVENT_CONNECT_RESPONSE:
+		start_perf(c, STEP_RESPONSE_QUEUE);
 		wq_insert(&wq, &c->work, connect_response);
 		break;
 	case RDMA_CM_EVENT_ESTABLISHED:
