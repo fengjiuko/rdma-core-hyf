@@ -78,18 +78,30 @@ int main(int argc, char **argv)
 	srq = (void *)1;
 	struct rdma_addrinfo address = {};
 	rai = &address;
-	start_time(STEP_FULL_CONNECT);
-	start_time(STEP_CONNECT);
+	if (role == role_connect) {
+		start_time(STEP_FULL_CONNECT);
+		for (uint32_t i = 0; i < num_conns; i++)
+			start_perf(&conns[i], STEP_FULL_CONNECT);
+	}
 	for (uint32_t i = 0; i < num_conns; i++) {
 		struct conn *c = &conns[i];
 		c->id = calloc(1, sizeof(*c->id));
 		c->id->context = c;
-		struct rdma_cm_event event = {};
 		if (role == role_connect) {
 			create_qp(&c->work);
 			modify_qp(c, IBV_QPS_INIT, STEP_INIT_QP_ATTR);
-			connect_qp(c);
-			clock_ns += 20000000;
+		}
+	}
+	if (role == role_connect) {
+		start_time(STEP_CONNECT);
+		for (uint32_t i = 0; i < num_conns; i++)
+			connect_qp(&conns[i]);
+		clock_ns += 20000000;
+	}
+	for (uint32_t i = 0; i < num_conns; i++) {
+		struct conn *c = &conns[i];
+		struct rdma_cm_event event = {};
+		if (role == role_connect) {
 			event.event = RDMA_CM_EVENT_CONNECT_RESPONSE;
 		} else {
 			event.event = RDMA_CM_EVENT_CONNECT_REQUEST;
@@ -109,8 +121,19 @@ int main(int argc, char **argv)
 		assert(c->trace_ns[queue][1] - c->trace_ns[queue][0] == 5001000);
 		assert(c->trace_ns[STEP_CONNECT][1] - c->trace_ns[STEP_CONNECT][0] > 5000000);
 	}
-	end_time(STEP_CONNECT);
-	end_time(STEP_FULL_CONNECT);
+	if (role == role_connect) {
+		end_time(STEP_CONNECT);
+		end_time(STEP_FULL_CONNECT);
+		const enum step windows[] = { STEP_FULL_CONNECT, STEP_CONNECT };
+		for (size_t j = 0; j < sizeof(windows) / sizeof(windows[0]); j++) {
+			enum step step = windows[j];
+			uint64_t wall = trace_ns[step][1] - trace_ns[step][0];
+			uint64_t sum = 0;
+			for (uint32_t i = 0; i < num_conns; i++)
+				sum += conns[i].trace_ns[step][1] - conns[i].trace_ns[step][0];
+			assert(sum > wall && wall > 30000000);
+		}
+	}
 	endpoint_ready_ns = gettime_ns();
 	show_trace();
 	for (uint32_t i = 0; i < num_conns; i++) {

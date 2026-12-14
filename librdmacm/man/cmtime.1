@@ -40,12 +40,18 @@ of connections.  This is useful to identify steps which take a significant
 amount of time.  The min and max values are the smallest and largest times
 that any single connection took to complete a given step.
 
-The 'total' and 'avg/iter' times measure the time to complete a given step
+The 'total' and 'avg/conn' times measure the time to complete a given step
 for all connections.  These two values take into account asynchronous
 operations.  For steps which are serial, the total and sum values will be
 roughly the same.  For asynchronous steps, the total may be significantly
-lower than the sum, as multiple connections will be in progress simultanesously.
-The avg/iter is the total time divided by the number of connections.
+lower than the sum, as multiple connections will be in progress simultaneously.
+The avg/conn column (formerly avg/iter) is the total time divided by the
+number of connections. For precise values, divide stage_batch_ns by the
+connection count and by 1000 to obtain microseconds per connection.
+The client full connect row suppresses the sum and us/conn columns.
+Its individual elapsed times are available in stage_samples_ns full_connect.
+The cm connect interval includes asynchronous work and waiting. The connect
+call and accept call rows time only the corresponding API calls.
 
 In many cases, times may not be available or only available on the clients.
 Is such situations, the output will show 0.  Stats printed by each instance

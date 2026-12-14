@@ -488,8 +488,6 @@ static void create_qp(struct work_item *item)
 	attr.cap.max_inline_data = 0;
 
 	start_perf(c, STEP_CREATE_QP);
-	uint64_t expected = 0;
-	atomic_compare_exchange_strong(&endpoint_start_ns, &expected, c->trace_ns[STEP_CREATE_QP][0]);
 	if (atomic_load(&cur_qpn) == 0) {
 		c->qp = ibv_create_qp(pd, &attr);
 		if (!c->qp) {
@@ -500,6 +498,14 @@ static void create_qp(struct work_item *item)
 		sleep_us(mimic_qp_delay);
 	}
 	end_perf(c, STEP_CREATE_QP);
+	/* Keep trace bookkeeping outside the verbs sample. Workers can finish
+	 * out of order. Preserve the earliest start, including client dispatch.
+	 */
+	uint64_t start = c->trace_ns[STEP_CREATE_QP][0];
+	uint64_t first = atomic_load(&endpoint_start_ns);
+	while ((!first || start < first) &&
+	       !atomic_compare_exchange_weak(&endpoint_start_ns, &first, start))
+		;
 	atomic_fetch_add(&completed[STEP_CREATE_QP], 1);
 }
 
